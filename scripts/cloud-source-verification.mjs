@@ -1,7 +1,7 @@
 import { appendFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import { createActionsReader, GitHubActionsRateLimitError } from "./github-actions-reader.mjs";
-import { deferredProducer, requestDeferredProducer, sourceAdmissionJob, createReleaseRerunner } from "./cloud-release-admission.mjs";
+import { deferredProducer, isExternalCheckRun, requestDeferredProducer, sourceAdmissionJob, createReleaseRerunner } from "./cloud-release-admission.mjs";
 import { createRunnerLossRetry } from "./cloud-readiness-runner-loss.mjs";
 
 const repository = "paperclipai/paperclip";
@@ -61,11 +61,12 @@ export async function readSourceVerification(sha, api, { failFast = false, onJob
     if (batch.jobs.length < 100) break;
     if (page === 10) throw new Error("Cloud readiness job listing is incomplete.");
   }
-  const matches = jobs.filter((job) => job.name === sourceVerificationJob);
+  const workflowJobs = jobs.filter((job) => !isExternalCheckRun(job));
+  const matches = workflowJobs.filter((job) => job.name === sourceVerificationJob);
   if (matches.length > 1) throw new Error("Cloud source verification job is ambiguous.");
-  await onJobs?.(jobs.filter(job => job.head_sha === sha && job.run_id === run.id && job.run_attempt === run.run_attempt));
+  await onJobs?.(workflowJobs.filter(job => job.head_sha === sha && job.run_id === run.id && job.run_attempt === run.run_attempt));
   if (failFast) {
-    const failure = jobs.find((job) => !nonGating(job) && job.status === "completed" &&
+    const failure = workflowJobs.find((job) => !nonGating(job) && job.status === "completed" &&
       ["failure", "cancelled", "timed_out", "action_required", "startup_failure", "stale"].includes(job.conclusion) &&
       job.head_sha === sha && job.run_id === run.id && job.run_attempt === run.run_attempt);
     if (failure) {
@@ -87,7 +88,7 @@ export async function readSourceVerification(sha, api, { failFast = false, onJob
     const current = await api(`/repos/${repository}/actions/runs/${run.id}`);
     if (!trustedRun(current, sha, workflow.id) || current.run_attempt !== run.run_attempt) return undefined;
     if (job?.conclusion === "skipped" && current.status !== "completed") return undefined;
-    if (deferredProducer(jobs, current, sourceAdmissionJob)) throw new SourceVerificationDeferred("Source checks are deferred until release admission.");
+    if (deferredProducer(workflowJobs, current, sourceAdmissionJob)) throw new SourceVerificationDeferred("Source checks are deferred until release admission.");
     throw new SourceVerificationFailed(`Cloud source verification did not pass for ${sha} (run ${run.id}, attempt ${run.run_attempt}). Rerun Cloud readiness before retrying the release.`, run);
   }
   return undefined;

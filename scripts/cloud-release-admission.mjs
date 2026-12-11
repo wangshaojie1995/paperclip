@@ -56,12 +56,28 @@ export async function releaseAdmitted(sha, { api, event = "push", attempt = 1, i
   return false;
 }
 
+const externalCheckRunUrl = /^https:\/\/github\.com\/paperclipai\/paperclip\/runs\/[1-9]\d*$/;
+
+// GitHub attaches Check Runs created via POST /check-runs with GITHUB_TOKEN
+// (such as the external "Core source verification" monitor) to an existing
+// github-actions Check Suite for the same commit, so the workflow run's
+// /jobs endpoint returns them alongside real jobs. Real Actions jobs always
+// link to /actions/runs/{run_id}/job/{job_id}; external Check Runs link to
+// /runs/{id} with no runner, labels, or steps.
+export function isExternalCheckRun(job) {
+  return typeof job?.html_url === "string" && externalCheckRunUrl.test(job.html_url) &&
+    job.runner_id == null &&
+    (!Array.isArray(job.labels) || job.labels.length === 0) &&
+    (!Array.isArray(job.steps) || job.steps.length === 0);
+}
+
 export function deferredProducer(jobs, run, admissionJob) {
-  const admission = jobs.filter(job => job.name === admissionJob);
-  const remaining = jobs.filter(job => job.name !== admissionJob);
+  const workflowJobs = jobs.filter(job => !isExternalCheckRun(job));
+  const admission = workflowJobs.filter(job => job.name === admissionJob);
+  const remaining = workflowJobs.filter(job => job.name !== admissionJob);
   return run.status === "completed" && run.conclusion === "success" && admission.length === 1 && admission[0].status === "completed" && admission[0].conclusion === "success" && remaining.length > 0 &&
     remaining.every(job => job.status === "completed" && job.conclusion === "skipped") &&
-    jobs.every(job => job.run_id === run.id && job.run_attempt === run.run_attempt && job.head_sha === run.head_sha);
+    workflowJobs.every(job => job.run_id === run.id && job.run_attempt === run.run_attempt && job.head_sha === run.head_sha);
 }
 
 async function producerJobs(run, api) {
@@ -87,7 +103,7 @@ export async function readMigratorPublication(sha, api) {
   const current = await api(`/repos/${repository}/actions/runs/${run.id}`);
   if (current.id !== run.id || !trusted(current, sha, workflow) || current.run_attempt !== run.run_attempt || current.status !== "completed") return false;
   if (current.conclusion !== "success") throw new Error("Exact-source migrator publication failed; inspect its workflow before retrying.");
-  const jobs = await producerJobs(current, api);
+  const jobs = (await producerJobs(current, api)).filter(job => !isExternalCheckRun(job));
   if (!jobs.every(job => job.run_id === run.id && job.run_attempt === current.run_attempt && job.head_sha === sha)) return false;
   const publish = jobs.filter(job => job.name === "publish");
   if (publish.length !== 1 || publish[0].status !== "completed" || publish[0].conclusion !== "success") return false;
@@ -104,7 +120,7 @@ export async function requestDeferredProducer({ file, sha, admissionJob, api, re
   if (!run) return "pending";
   const key = `${run.id}/${run.run_attempt}`;
   if (requested.has(key)) return "pending";
-  const jobs = await producerJobs(run, api);
+  const jobs = (await producerJobs(run, api)).filter(job => !isExternalCheckRun(job));
   if (run.status !== "completed") {
     const current = jobs.filter(job => job.run_id === run.id && job.run_attempt === run.run_attempt && job.head_sha === sha);
     // Admission itself succeeds for both outcomes. Only an actual build is
