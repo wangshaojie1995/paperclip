@@ -3,6 +3,7 @@ import { captureEnvironmentAcquisitionDiagnostic } from "../environment-acquisit
 import { describe, expect, it } from "vitest";
 import type { heartbeatRuns } from "@paperclipai/db";
 import { attachRemoteRunnerRecoveryDiagnostic, RemoteRunnerRecoveryError } from "../native-runtime/remote-runner-recovery-diagnostics.js";
+import { nativeSupervisorBusyError } from "../native-runtime/native-supervisor-busy-diagnostics.js";
 import { collectRunFailureDiagnostics, collectRunFailureHostTokenSecrets, collectRunFailureSecretValues, redactRunFailureSecretValues, sanitizeRunFailureDiagnostics, sanitizeRunFailureText } from "../run-failure-diagnostics.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
@@ -264,6 +265,24 @@ describe("run failure diagnostics", () => {
     expect(collectRunFailureDiagnostics(run({ errorCode: "runner_remote_process_identity_unavailable", resultJson: {
       remoteRunnerRecovery: { stage: "process_verification", reason: "process_not_running", runnerLifecycle: "private-state", runnerSettled: "yes" },
     } }), {}).execution).toEqual({ remoteRunnerRecoveryStage: "process_verification", remoteRunnerRecoveryReason: "process_not_running" });
+  });
+
+  it("exports which warm owner condition made the supervisor busy", () => {
+    const busy = nativeSupervisorBusyError({ stage: "warm_retirement", owner: "ingress", reasons: ["busy", "runner_executing"] });
+    expect(busy.message).toBe("native_session_supervisor_busy");
+    expect(sanitizeRunFailureDiagnostics(collectRunFailureDiagnostics(run({ errorCode: "native_continuation_requires_reconciliation" }),
+      { error: new Error("wrapped", { cause: busy }) })).execution).toMatchObject({
+      nativeSupervisorBusyStage: "warm_retirement", nativeSupervisorBusyOwner: "ingress", nativeSupervisorBusyReasons: "busy,runner_executing",
+    });
+    const forged = Object.assign(new Error("native_session_supervisor_busy"), { nativeSupervisorBusy: {
+      stage: "warm_ingress_recheck", owner: "task", reasons: ["private path /tmp/x", 7, "ingress_owner_changed"] } });
+    expect(collectRunFailureDiagnostics(run({ errorCode: "native_continuation_requires_reconciliation" }), { error: forged }).execution)
+      .toMatchObject({ nativeSupervisorBusyStage: "warm_ingress_recheck", nativeSupervisorBusyOwner: "task",
+        nativeSupervisorBusyReasons: "ingress_owner_changed" });
+    const unknownOwner = Object.assign(new Error("native_session_supervisor_busy"), { nativeSupervisorBusy: {
+      stage: "warm_retirement", owner: "someone", reasons: ["busy"] } });
+    expect(collectRunFailureDiagnostics(run({ errorCode: "native_continuation_requires_reconciliation" }), { error: unknownOwner })
+      .execution.nativeSupervisorBusyOwner).toBeUndefined();
   });
 
   it("exports the remote recovery stage and reason from an error thrown before the result was saved", () => {
