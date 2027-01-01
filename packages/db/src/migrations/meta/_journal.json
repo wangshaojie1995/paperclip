@@ -4271,6 +4271,13 @@
       "when": 1798826045318,
       "tag": "0611_external_work_receipt_keys",
       "breakpoints": true
+    },
+    {
+      "idx": 612,
+      "version": "7",
+      "when": 1798829829716,
+      "tag": "0612_blushing_fabian_cortez",
+      "breakpoints": true
     }
   ]
 }

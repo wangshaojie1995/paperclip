@@ -7,7 +7,7 @@ import {
   reflectProposalLifecycleOnInteraction,
 } from "./secret-proposal-interactions.js";
 import { withAgentAppearance } from "@paperclipai/shared";
-import { and, count, desc, eq, gte, inArray, lte, or, sql } from "drizzle-orm";
+import { and, count, desc, eq, gte, inArray, isNull, lte, notInArray, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -20,12 +20,13 @@ import {
   userSecretDeclarations,
   userSecretDefinitions,
 } from "@paperclipai/db";
-import type { SecretProvider } from "@paperclipai/shared";
+import type { SecretProvider, SecretVisibility } from "@paperclipai/shared";
 import { badRequest, conflict, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
 import { getSecretProvider } from "../secrets/provider-registry.js";
 import { agentService } from "./agents.js";
 import { logActivity } from "./activity-log.js";
 import { normalizeSecretKey, secretService } from "./secrets.js";
+import { isAgentAuthorizedForRestrictedSecret, isRestrictedSecret } from "./secret-access.js";
 
 const CONFIG_PATH_RE = /^(?:env\.[A-Za-z_][A-Za-z0-9_]*|access\.[A-Za-z_][A-Za-z0-9_]*)$/;
 const SECRET_NAME_RE = /^[^/\s]+(?:\/[^/\s]+)*$/;
@@ -319,12 +320,20 @@ export function createSecretProposalsService(db: Db) {
         eq(companySecrets.companyId, context.companyId),
       )).then((rows) => rows[0] ?? null);
       const sourceBindingAllowsUserSecret = Boolean(input.sourceConfigPath) && secret?.scope === "user";
+      const bindableStoredScope =
+        secret?.scope === "company" || secret?.scope === "team" || secret?.scope === "restricted";
       if (
         !secret
         || secret.status === "deleted"
-        || (secret.scope !== "company" && !sourceBindingAllowsUserSecret)
+        || (!bindableStoredScope && !sourceBindingAllowsUserSecret)
       ) {
         throw notFound("Secret not found");
+      }
+      if (!input.sourceConfigPath && isRestrictedSecret(secret)) {
+        const agentAllowed = await isAgentAuthorizedForRestrictedSecret(db, context.companyId, secret, run.agentId);
+        if (!agentAllowed) {
+          throw notFound("Secret not found");
+        }
       }
       sourceSecretLabel = secret.name;
     }
@@ -520,12 +529,25 @@ export function createSecretProposalsService(db: Db) {
   async function listForBoard(
     companyId: string,
     status?: string | null,
-    options: { limit?: number; offset?: number; order?: "created" | "resolved"; originIssueId?: string | null } = {},
+    options: {
+      limit?: number;
+      offset?: number;
+      order?: "created" | "resolved";
+      originIssueId?: string | null;
+      excludedOriginIssueIds?: readonly string[];
+    } = {},
   ) {
+    const excludedIds = options.excludedOriginIssueIds ?? [];
     const rows = await db.select().from(companySecretProposals).where(and(
       eq(companySecretProposals.companyId, companyId),
       status ? eq(companySecretProposals.status, status) : undefined,
       options.originIssueId ? eq(companySecretProposals.originIssueId, options.originIssueId) : undefined,
+      excludedIds.length > 0
+        ? or(
+            isNull(companySecretProposals.originIssueId),
+            notInArray(companySecretProposals.originIssueId, [...excludedIds]),
+          )
+        : undefined,
     )).orderBy(
       // "resolved" puts the most recent decisions first; undecided rows follow by age.
       ...(options.order === "resolved"
@@ -555,7 +577,7 @@ export function createSecretProposalsService(db: Db) {
 
   async function applySecretApproval(txDb: Db, proposal: Proposal, input: {
     resolvedByUserId: string;
-    overrides?: { name?: string; description?: string | null; providerConfigId?: string | null };
+    overrides?: { name?: string; description?: string | null; providerConfigId?: string | null; visibility?: SecretVisibility };
   }) {
     if (!proposal.valueCiphertext) throw conflict("Proposed secret value is no longer available");
     const name = input.overrides?.name?.trim() || proposal.proposedName || "";
@@ -573,11 +595,23 @@ export function createSecretProposalsService(db: Db) {
       throw notFound("Provider vault not found");
     }
     const provider = (providerConfig?.provider ?? "local_encrypted") as SecretProvider;
+    const visibility: SecretVisibility = input.overrides?.visibility === "private" ? "private" : "open";
     const created = await secrets.create(
       proposal.companyId,
       {
         name,
         key: proposal.proposedKey || normalizeSecretKey(name.split("/").at(-1) || ""),
+        visibility,
+        ...(visibility === "private"
+          ? {
+              accessMembers: [
+                ...(input.resolvedByUserId && input.resolvedByUserId !== "board"
+                  ? [{ subjectType: "user" as const, subjectId: input.resolvedByUserId, accessLevel: "manage" as const }]
+                  : []),
+                { subjectType: "agent" as const, subjectId: proposal.proposedByAgentId, accessLevel: "use" as const },
+              ],
+            }
+          : {}),
         provider,
         providerConfigId,
         value,
@@ -713,7 +747,7 @@ export function createSecretProposalsService(db: Db) {
   async function approve(companyId: string, proposalId: string, input: {
     resolvedByUserId: string;
     cascade?: boolean;
-    overrides?: { name?: string; description?: string | null; providerConfigId?: string | null };
+    overrides?: { name?: string; description?: string | null; providerConfigId?: string | null; visibility?: SecretVisibility };
     assertCanResolve?: (proposal: Proposal, txDb: Db) => Promise<void>;
   }) {
     const loadForApproval = async (txDb: Db) => {
@@ -748,6 +782,7 @@ export function createSecretProposalsService(db: Db) {
             throw conflict(`Binding proposal requires pending secret proposal ${dependency.id}; retry with cascade=true`);
           }
           assertNotExpired(dependency);
+          await input.assertCanResolve?.(dependency, txDb);
           const created = await applySecretApproval(txDb, dependency, input);
           await markApproved(txDb, dependency, {
             resolvedByUserId: input.resolvedByUserId,
